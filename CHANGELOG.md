@@ -1,5 +1,59 @@
 # Changelog
 
+## v0.7.0 — 2026-12-14
+
+There are no behaviour changes to existing APIs in this release: every addition
+is a new identifier. `ErrResetStats` leaves the occurrence controls alone — it
+zeroes only the reported stats, so a `Times` budget is not replenished and
+`After`/`Every` keep their position.
+
+### Toolchain
+
+- The module now requires Go 1.27 (`go.mod` declares `go 1.27.5`).
+
+### Added
+
+- **Assertions.**
+  - `True(b)` / `False(b)`.
+  - `Zero(v)` / `NotZero(v)`, which compare against the zero value of `v`'s
+    dynamic type. Typed nil pointers, maps, slices, channels and funcs are zero;
+    an empty but non-nil slice or map is not.
+  - `Len(v, n)`, `Empty(v)` and `NotEmpty(v)` for strings, slices, arrays, maps
+    and channels.
+  - `MapContains(m, key, value)`, `MapContainsKey(m, key)` and
+    `MapNotContainsKey(m, key)`.
+  - `SliceNotContains(s, v)`, `SliceContainsAll(s, want)` (set semantics:
+    duplicates in `want` and an empty `want` pass) and
+    `SliceEqUnordered(a, b)` (multiset semantics: duplicate counts must match).
+  - `Regexp(s, pattern)` and `NotRegexp(s, pattern)`; an invalid pattern panics
+    with the compile error.
+  - `JSONEq(a, b)`, which compares decoded JSON values with exact numeric
+    comparison, so key order and whitespace do not matter and large integers
+    are not rounded (`1`, `1.0` and `1e0` are equal).
+  - `Error(err)` (a typed nil error counts as nil), `ErrAs(err, &target)` for
+    `errors.As`, `NotPanics(f)` and `IsNot[T](x)`.
+- **Fault controls.**
+  - `Once()` (= `Times(1)`), `Times(n)` (a lifetime fire budget, exact under
+    concurrent checks), `After(n)` (the first `n` checks are ineligible) and
+    `Every(n)` (only 1-based multiples of `n` are eligible).
+  - `WithPanic(v)` panics with `v` after any `Delay`, instead of returning an
+    error. It wins over `WithError` and `WithErrorFunc`, and `FaultTransport` /
+    `FaultHandler` ignore it.
+  - `WithErrorFunc(f)` returns `f(name)` exactly when the fault fires.
+  - The occurrence controls compose with each other and with `Prob` and the
+    other options. An ineligible check does not draw from the probability
+    source, and a `Times` budget counts fires, not checks; once spent, later
+    checks neither fire nor draw.
+- **Fault introspection.** `FaultInfo{Name, Stats}`, `FaultNames()`, `Faults()`
+  (both sorted) and `ErrUnused()`, which names configured points with
+  `Checks == 0`.
+- **I/O fault injection.** `FaultReader(name, r)`, `FaultWriter(name, w)` and
+  `FaultReadCloser(name, rc)` consult the fault point once per operation. A
+  fault error means the underlying `Read` or `Write` was not called; a
+  `Delay`-only fault sleeps and then passes through; `Close` bypasses the point.
+- **Examples.** `example_assert_extra_test.go`, `example_iofault_test.go` and
+  `example_fault_extra_test.go`, plus README coverage of the new API.
+
 ## v0.6.0 — 2026-11-18
 
 ### Behaviour changes

@@ -5,8 +5,11 @@ A panic-based assertion library for Go, with fault injection for tests.
 - **Typed assertions** built on generics.
 - **Fail-fast**: a failed assertion panics. `check.Recover` and `check.Run` turn
   that panic into a normal test failure.
-- **Fault injection**: make a function, an HTTP client or an HTTP server fail,
-  stall or misbehave, with seeds so you can replay a run.
+- **Fault injection**: make a function, an HTTP client, an HTTP server or an
+  `io.Reader`/`io.Writer` fail, stall or misbehave, with occurrence limits,
+  delays, panics and seeds so you can replay a run.
+- **Introspection**: list the configured fault points and assert that a test
+  reached every one.
 - **Zero dependencies**: it uses only the Go standard library.
 
 > **v0.x:** the API may change between minor versions; every change is listed in
@@ -37,6 +40,13 @@ become a prefix: `check.Eq(1, 2, "retries")` panics with `retries: 1 == 2`.
 ## Assertions
 
 ```go
+// Booleans and zero values.
+check.True(b)                      // b is true
+check.False(b)                     // b is false
+check.Zero(v)                      // v is the zero value of its type
+check.NotZero(v)                   // v is not the zero value
+
+// Equality and ordering.
 check.Eq(a, b)                     // a == b          (comparable types)
 check.NotEq(a, b)                  // a != b
 check.GT(a, b)                     // a >  b          (ordered types)
@@ -45,28 +55,66 @@ check.LT(a, b)                     // a <  b
 check.LTE(a, b)                    // a <= b
 check.Between(a, low, high)        // low <  a <  high
 check.BetweenInclusive(a, low, high) // low <= a <= high
+check.InDelta(a, b, delta)         // |a - b| <= delta, any int or float type
 
+// Nil and types.
 check.Nil(x)                       // x is nil, including a typed nil
 check.NotNil(x)
 check.Is[T](x)                     // x holds a value of type T
-check.ErrIs(err, target)           // errors.Is(err, target)
-check.NoErr(err)                   // err is nil
-check.ErrContains(err, "text")     // err is not nil and its message has "text"
-check.Must(v, err)                 // returns v; panics if err is not nil
+check.IsNot[T](x)                  // x does not hold a value of type T
 
-check.InDelta(a, b, delta)         // |a - b| <= delta, any int or float type
-check.Contains(s, "text")          // strings
-check.NotContains(s, "text")
+// Length.
+check.Len(v, n)                    // string, slice, array, map or chan
+check.Empty(v)                     // length zero
+check.NotEmpty(v)                  // length above zero
 
-check.SliceEq(a, b)
+// Maps.
+check.MapContains(m, key, value)   // key is present and maps to value
+check.MapContainsKey(m, key)
+check.MapNotContainsKey(m, key)
+
+// Slices.
+check.SliceEq(a, b)                // same values in the same order
+check.SliceEqUnordered(a, b)       // same values in any order, duplicates counted
 check.SliceContains(s, v)
+check.SliceNotContains(s, v)
+check.SliceContainsAll(s, want)    // every value in want is present
 check.SliceSorted(s)
 
+// Strings and regular expressions.
+check.Contains(s, "text")
+check.NotContains(s, "text")
+check.Regexp(s, pattern)
+check.NotRegexp(s, pattern)
+
+// JSON.
+check.JSONEq(a, b)                 // equal decoded values
+
+// Errors and panics.
+check.Error(err)                   // err is not nil
+check.ErrIs(err, target)           // errors.Is(err, target)
+check.ErrAs(err, &target)          // errors.As(err, &target)
+check.NoErr(err)                   // err is nil
+check.ErrContains(err, "text")     // err is not nil and its message has "text"
 check.Panics(func() { ... })       // the function must panic
+check.NotPanics(func() { ... })    // the function must not panic
+check.Must(v, err)                 // returns v; panics if err is not nil
 ```
 
 `Nil` and `NotNil` see through typed nils: a nil `*T`, map, slice, channel, func
-or interface counts as nil.
+or interface counts as nil. `Zero` and `NotZero` compare `v` against the zero
+value of its dynamic type: the same typed nils are zero, but an empty non-nil
+slice or map is not.
+
+`SliceContainsAll` treats `want` as a set, so duplicates in `want` and an empty
+`want` pass. `SliceEqUnordered` treats both slices as multisets, so duplicate
+counts must match.
+
+`Regexp` and `NotRegexp` fail with the compile error if the pattern is invalid.
+`JSONEq` decodes both sides and compares the values with exact numeric
+comparison: `1`, `1.0` and `1e0` are equal, distinct large integers are not
+rounded, and object key order and whitespace do not matter. Invalid JSON names
+the side that failed and the parse error.
 
 `InDelta` works for `time.Duration` and for floats. NaN is never within a delta.
 
@@ -185,11 +233,20 @@ A point that was never configured returns nil, so production code that carries
 | `Prob(p)` | Fire with probability `p`, from 0 to 1. `Prob(0)` never fires, `Prob(1)` always fires. NaN or a value out of range panics. |
 | `Delay(d)` | Sleep `d` when the fault fires. Then `ErrPoint` returns nil, so the fault only adds latency, unless `WithError` is also given. |
 | `WithError(err)` | Return exactly `err` (not wrapped) when the fault fires. |
+| `WithErrorFunc(f)` | Return exactly `f(name)` when the fault fires. It runs after any `Delay`. A nil `f` panics. |
+| `WithPanic(v)` | Panic with `v` after any `Delay`, instead of returning an error. It wins over `WithError` and `WithErrorFunc`; a nil `v` panics. `FaultTransport` and `FaultHandler` ignore it and keep their HTTP semantics. |
+| `Once()` | `Times(1)`: fire at most once over the point's lifetime. |
+| `Times(n)` | Fire at most `n` times over the point's lifetime. `Times(0)` never fires; a negative `n` panics. The budget is exact under concurrent checks. |
+| `After(n)` | The first `n` checks are ineligible; check `n+1` and later may fire. A negative `n` panics. |
+| `Every(n)` | Only checks whose 1-based index is a multiple of `n` are eligible. `n` must be positive. |
 | `Seed(n)` | Set the global seed. Points configured afterwards, without `WithSeed`, derive their source from it and from their name. |
 | `WithSeed(n)` | Seed one point. It overrides the global seed. |
 | `FaultSeed()` | The current global seed. Log it when a test fails. |
 | `ErrStats(name)` | A `FaultStats{Checks, Fired}` snapshot. The zero value if the point is unknown. |
-| `ErrResetStats(name)` | Zero the stats and keep the config. |
+| `ErrResetStats(name)` | Zero the reported stats and keep the config. It does not rewind `After`/`Every` or replenish a `Times` budget. |
+| `FaultNames()` | The configured point names, sorted. |
+| `Faults()` | Every configured point with a stats snapshot, sorted by name. Each item is a `FaultInfo{Name, Stats}`. |
+| `ErrUnused()` | The configured point names whose `Checks` is 0, sorted. |
 | `ErrRemove(name)` | Remove one point. |
 | `ErrReset()` | Remove every point. |
 | `WithFaults(t)` | Save the points, remove them all, and restore them with `t.Cleanup`. |
@@ -206,6 +263,12 @@ ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 defer cancel()
 err := check.ErrPointCtx(ctx, "stuck") // returns the context error if it ends first
 ```
+
+**Composition.** `Once`, `Times`, `After` and `Every` compose with each other
+and with `Prob`, `Delay`, `WithError`, `WithErrorFunc` and `WithPanic`. The
+occurrence controls are evaluated first: an ineligible check does not draw from
+the probability source, and a `Times` budget counts fires, not checks. Once the
+budget is spent, later checks neither fire nor draw.
 
 **Reproduce a flaky run.** The same seed replays the same fired and not-fired
 sequence for each name, in any order of configuration:
@@ -229,6 +292,18 @@ _ = check.ErrPoint("db.query")
 check.Eq(check.ErrStats("db.query"), check.FaultStats{Checks: 1, Fired: 1})
 ```
 
+`ErrUnused` reports configured points that were never reached, `FaultNames`
+lists them and `Faults` returns `[]FaultInfo` with a stats snapshot for each.
+Use them to assert coverage or to dump the whole set when a test fails.
+
+```go
+check.ErrCfg("db.query")
+check.ErrCfg("cache.get")
+_ = check.ErrPoint("db.query")
+check.SliceEq(check.FaultNames(), []string{"cache.get", "db.query"})
+check.SliceEq(check.ErrUnused(), []string{"cache.get"}) // never reached
+```
+
 **Not for parallel tests.** The set of fault points is one global. `WithFaults`,
 `ErrReset` and `Seed` change it for the whole process, so do not use them from
 tests that call `t.Parallel`: those tests would see and overwrite each other's
@@ -239,8 +314,10 @@ faults. Give each parallel test its own point names, and do not call
 
 `FaultTransport` wraps a client's `http.RoundTripper`. `FaultHandler` wraps a
 server's `http.Handler`. Both read a fault point once per request, so `Prob`,
-`Seed`, `Delay`, `ErrStats` and `WithFaults` work as they do for `ErrPoint`.
-Attach the fault with `check.HTTP`.
+`Seed`, `Delay`, `ErrStats`, `WithFaults` and the occurrence controls `Once`,
+`Times`, `After` and `Every` work as they do for `ErrPoint`. `WithPanic` is
+ignored on this path, so the fault keeps its HTTP behaviour. Attach the fault
+with `check.HTTP`.
 
 ```go
 check.ErrCfg("backend", check.HTTP(check.StatusFault(503)))
@@ -299,11 +376,45 @@ Notes:
   ends at the cut from a longer one. On an idle stream the error appears when
   the next upstream bytes arrive, not at the cut itself.
 
+## I/O fault injection
+
+`FaultReader`, `FaultWriter` and `FaultReadCloser` wrap an `io` value and
+consult a fault point once per operation. Attach the fault to the point with
+`ErrCfg`, as for `ErrPoint`.
+
+```go
+check.ErrCfg("disk.read", check.WithError(io.ErrUnexpectedEOF))
+r := check.FaultReader("disk.read", strings.NewReader("payload"))
+
+_, err := r.Read(make([]byte, 7))
+// err is io.ErrUnexpectedEOF; the underlying reader was not called
+```
+
+| Wrapper | Gated operations |
+| --- | --- |
+| `FaultReader(name, r)` | Every `Read`. |
+| `FaultWriter(name, w)` | Every `Write`. |
+| `FaultReadCloser(name, rc)` | Every `Read`. `Close` bypasses the point. |
+
+- One fault check per operation, never one per byte. The point is looked up on
+  every call, so configuring or removing it after the wrapper exists takes
+  effect on the next operation.
+- A fault error means the underlying `Read` or `Write` was not called. A
+  `Delay`-only fault sleeps in `ErrPoint` and then passes through, and a
+  `WithPanic` fault propagates to the caller.
+- `Close` on a `FaultReadCloser` calls the underlying `Close` directly and still
+  returns its error; it never consults the fault point, because the point models
+  an I/O operation, not a lifecycle event.
+- The wrapper is immutable. Concurrent use is safe if the underlying value is.
+  A nil argument panics, including a typed nil in the interface.
+
 ## Examples that run
 
 The snippets above are backed by tested examples: see `example_assert_test.go`,
-`example_tb_test.go`, `example_fault_test.go`, `example_httpfaults_test.go` and
-`example_http_test.go`. They run with `go test`.
+`example_assert_extra_test.go`, `example_tb_test.go`, `example_fault_test.go`,
+`example_fault_extra_test.go`, `example_iofault_test.go`,
+`example_httpfaults_test.go` and `example_http_test.go`. They run with
+`go test`.
 
 ## License
 
